@@ -1,0 +1,239 @@
+name: Quality Gate
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f quality-source.zip || unzip -qo quality-source.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: lab1/package-lock.json
+      - run: npm ci
+        working-directory: lab1
+      - run: npm run lint
+        working-directory: lab1
+      - run: npm run format:check
+        working-directory: lab1
+      - name: Controlled branch-protection demonstration
+        run: test ! -f ci/fail-demo
+
+  unit:
+    name: unit-tests
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f quality-source.zip || unzip -qo quality-source.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: lab1/package-lock.json
+      - run: npm ci
+        working-directory: lab1
+      - run: npm run test:coverage
+        working-directory: lab1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: lab1/coverage/
+          if-no-files-found: warn
+      - uses: codecov/codecov-action@v5
+        if: ${{ vars.ENABLE_CODECOV == 'true' }}
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lab1/coverage/lcov.info
+          disable_search: true
+
+  e2e:
+    name: e2e (${{ matrix.browser }})
+    needs: unit
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit, mobile]
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f quality-source.zip || unzip -qo quality-source.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: lab2/package-lock.json
+      - run: npm ci
+        working-directory: lab2
+      - run: npx playwright install --with-deps ${{ matrix.browser == 'mobile' && 'chromium' || matrix.browser }}
+        working-directory: lab2
+      - run: npx playwright test --project=${{ matrix.browser }}
+        working-directory: lab2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report-${{ matrix.browser }}
+          path: lab2/playwright-report/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-failure-${{ matrix.browser }}
+          path: lab2/test-results/
+          if-no-files-found: warn
+
+  visual:
+    name: visual-regression
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f quality-source.zip || unzip -qo quality-source.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: lab2/package-lock.json
+      - run: npm ci
+        working-directory: lab2
+      - run: npx playwright install --with-deps chromium
+        working-directory: lab2
+      - run: npm run test:visual
+        working-directory: lab2
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: visual-failure
+          path: lab2/test-results-visual/
+          if-no-files-found: warn
+
+  lighthouse:
+    name: lighthouse
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f quality-source.zip || unzip -qo quality-source.zip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: lab3/package-lock.json
+      - run: npm ci
+        working-directory: lab3
+      - run: npx playwright install --with-deps chromium
+        working-directory: lab3
+      - run: npm run audit
+        working-directory: lab3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lighthouse-report
+          path: lab3/artifacts/lighthouse/
+          if-no-files-found: warn
+
+  summary:
+    name: quality-gate
+    runs-on: ubuntu-latest
+    needs: [lint, unit, e2e, visual, lighthouse]
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f quality-source.zip || unzip -qo quality-source.zip
+      - name: Require each stage to pass
+        env:
+          LINT: ${{ needs.lint.result }}
+          UNIT: ${{ needs.unit.result }}
+          E2E: ${{ needs.e2e.result }}
+          VISUAL: ${{ needs.visual.result }}
+          LIGHTHOUSE: ${{ needs.lighthouse.result }}
+        run: |
+          set -o pipefail
+          node ci/gate.mjs | tee quality-summary.md "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-summary
+          path: quality-summary.md
+          if-no-files-found: warn
+
+  deploy-reports:
+    name: deploy-reports
+    needs: summary
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.summary.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: test ! -f quality-source.zip || unzip -qo quality-source.zip
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - run: node ci/pages.mjs
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public-reports
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  nightly-email:
+    name: nightly-email
+    needs: [summary, deploy-reports]
+    if: ${{ always() && github.event_name == 'schedule' && vars.ENABLE_NIGHTLY_EMAIL == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: quality-summary
+          path: nightly
+      - name: Send nightly summary to configured recipient
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_TO }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GATE_RESULT: ${{ needs.summary.result }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, smtplib, ssl
+          from email.message import EmailMessage
+          env = os.environ
+          summary = pathlib.Path('nightly/quality-summary.md')
+          message = EmailMessage()
+          message['Subject'] = 'Nightly Quality Gate: ' + env['GATE_RESULT']
+          message['From'] = env['SMTP_USER']
+          message['To'] = env['REPORT_EMAIL_TO']
+          body = summary.read_text() if summary.is_file() else 'Сводка этапов недоступна.'
+          message.set_content(body + '\n\n' + env['RUN_URL'])
+          with smtplib.SMTP_SSL(env['SMTP_HOST'], 465, context=ssl.create_default_context(), timeout=20) as mail:
+              mail.login(env['SMTP_USER'], env['SMTP_PASSWORD'])
+              mail.send_message(message)
+          PY
